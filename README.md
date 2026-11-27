@@ -66,8 +66,10 @@ con firma y accesos siguen necesitando señal.
 
 ### La pestaña Vehículo
 Cuando un guardia le pasa la camioneta a otro: patente, quién entrega, quién
-recibe y, solo si hay daño, la descripción y hasta 6 fotos (1280 px, con sello
-de fecha, hora y GPS). Es un acta como el cambio de turno (`CV-2026-0001`): el
+recibe, cinco fotos obligatorias siempre (frente, laterales, trasera e
+interior, 1024 px) y, solo si hay daño, la descripción y hasta 6 fotos más
+(1280 px). Todas con sello de fecha, hora y GPS. Migración de las cinco fotos:
+`20261127200000_fotos_vehiculo_tipo.sql`. Es un acta como el cambio de turno (`CV-2026-0001`): el
 texto se congela, lleva el SHA-256 de cada foto y la firman los dos con el
 dedo. Las fotos van a la carpeta `fotos-novedades`, bajo `vehiculos/`. La
 patente se guarda sin guiones ni espacios (`ABCD12`) y el formulario sugiere

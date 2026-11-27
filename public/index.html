@@ -1744,7 +1744,15 @@ async function abrirFormularioTurno() {
  * sus fotos. La firman los dos con el dedo en el mismo teléfono. Sin daño no
  * se pide nada más. */
 const VE_MAX_FOTOS = 6;
-let veFotos = [];          // [{ foto: dataURL, lat, lon, exactitud_m }]
+let veFotos = [];          // las del daño: [{ foto: dataURL, lat, lon, exactitud_m }]
+/* Las cinco fotos que se sacan SIEMPRE, haya daño o no: una por cada lado.
+ * Sin las cinco no se puede emitir el acta (el servidor también lo revisa). */
+const VE_LADOS = [
+  ["frente", "Frente"], ["lateral_izq", "Lateral izquierdo"], ["lateral_der", "Lateral derecho"],
+  ["trasera", "Trasera"], ["interior", "Interior"],
+];
+const VE_ROTULO = Object.fromEntries([...VE_LADOS, ["dano", "Daño"]]);
+let veLados = {};          // { frente: { foto, lat, lon, exactitud_m }, ... }
 let vePatentes = [];
 
 const patenteLimpia = (v) => String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
@@ -1800,6 +1808,7 @@ async function abrirFormularioVehiculo() {
   const yo = ESTADO.usuario.tipo === "guardia" ? ESTADO.usuario : null;
   const yoId = yo ? (trabajadores.find((t) => t.nombre === yo.nombre) || {}).id : null;
   veFotos = [];
+  veLados = {};
 
   abrirCajon("Cambio de vehículo", `
     <form id="f-vehiculo">
@@ -1814,6 +1823,9 @@ async function abrirFormularioVehiculo() {
 
       <label for="ve-recibe">¿Quién la recibe?</label>
       <select id="ve-recibe" required>${opciones(yoId)}</select>
+
+      <span class="titulito" style="margin-top:1rem">Fotos de la camioneta (las 5 son obligatorias)</span>
+      <div class="veLados" id="ve-lados"></div>
 
       <span class="titulito" style="margin-top:1rem">¿Tiene algún daño?</span>
       <div class="fila" style="gap:.5rem">
@@ -1853,6 +1865,18 @@ async function abrirFormularioVehiculo() {
         if (conDano()) veUbicar();          // la ubicación se pide antes de la primera foto
       };
     }
+    veLadosPintar();
+    // Cada lado tiene su propio botón: se toca, se abre la cámara y la foto
+    // queda en su lugar. Tocar una ya sacada la vuelve a sacar.
+    $("#ve-lados").onchange = async (ev) => {
+      const input = ev.target.closest("input[data-lado]");
+      if (!input) return;
+      const f = input.files[0];
+      input.value = "";
+      if (!f) return;
+      try { veLados[input.dataset.lado] = await veProcesarFoto(f, 1024); veLadosPintar(); }
+      catch (_) { recado("No se pudo leer esa foto. Intente de nuevo.", true); }
+    };
     $("#ve-foto").onchange = async (ev) => {
       const f = ev.target.files[0];
       ev.target.value = "";
@@ -1875,6 +1899,12 @@ async function abrirFormularioVehiculo() {
       if (conDano() && $("#ve-danos").value.trim().length < 5) {
         recado("Describa el daño: dónde está y cómo es.", true); $("#ve-danos").focus(); return;
       }
+      const faltan = VE_LADOS.filter(([k]) => !veLados[k]).map(([, r]) => r.toLowerCase());
+      if (faltan.length) {
+        recado(`Faltan fotos de la camioneta: ${faltan.join(", ")}.`, true);
+        $("#ve-lados").scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
       if (conDano() && !veFotos.length &&
           !confirm("No sacó ninguna foto del daño. ¿Emitir el acta igual, sin fotos?")) return;
       const boton = $("#f-vehiculo button[type=submit]");
@@ -1888,10 +1918,14 @@ async function abrirFormularioVehiculo() {
               recibe_trabajador_id: $("#ve-recibe").value,
               con_danos: conDano(),
               danos: conDano() ? $("#ve-danos").value : "",
-              fotos: conDano() ? veFotos : [],
+              fotos: [
+                ...VE_LADOS.map(([k]) => ({ ...veLados[k], tipo: k })),
+                ...(conDano() ? veFotos.map((f) => ({ ...f, tipo: "dano" })) : []),
+              ],
             },
           });
           veFotos = [];
+          veLados = {};
           cerrarCajon();
           recado("Acta emitida. Falta que firmen los dos.");
           await refrescarVehiculos();
@@ -1900,6 +1934,19 @@ async function abrirFormularioVehiculo() {
       });
     };
   });
+}
+
+function veLadosPintar() {
+  const caja = $("#ve-lados");
+  if (!caja) return;
+  caja.innerHTML = VE_LADOS.map(([k, rotulo]) => {
+    const f = veLados[k];
+    return `<label class="veLado${f ? " veLado--lista" : ""}">
+      ${f ? `<img src="${f.foto}" alt="${rotulo}">` : `<span class="veLado__mas">📷</span>`}
+      <span class="veLado__rot">${f ? "✓ " : ""}${rotulo}</span>
+      <input type="file" accept="image/*" capture="environment" data-lado="${k}" hidden>
+    </label>`;
+  }).join("");
 }
 
 function veFotosPintar() {
@@ -1933,7 +1980,7 @@ function veUbicar() {
 
 /** La foto reducida (1280 px, como un incidente) y con su sello de fecha,
  *  hora y coordenadas, igual que en Novedades. */
-async function veProcesarFoto(archivo) {
+async function veProcesarFoto(archivo, ancho = 1280) {
   const pos = await Promise.race([veUbicar(), new Promise((l) => setTimeout(() => l(vePos), 1500))]);
   const url = URL.createObjectURL(archivo);
   try {
@@ -1941,7 +1988,7 @@ async function veProcesarFoto(archivo) {
       const i = new Image();
       i.onload = () => listo(i); i.onerror = () => falla(new Error("imagen")); i.src = url;
     });
-    const w = Math.min(1280, img.width), h = Math.round(img.height * w / img.width);
+    const w = Math.min(ancho, img.width), h = Math.round(img.height * w / img.width);
     const c = document.createElement("canvas"); c.width = w; c.height = h;
     const x = c.getContext("2d");
     x.drawImage(img, 0, 0, w, h);
@@ -2104,10 +2151,11 @@ async function abrirActa(cual, id) {
 
     <div class="actaTexto">${esc(d.cuerpo)}</div>
     ${(r.fotos || []).length ? `
-      <h3 style="margin:1rem 0 .5rem">Fotos del daño</h3>
+      <h3 style="margin:1rem 0 .5rem">Fotos</h3>
       <div class="veFotos">${r.fotos.map((f) => `
         <a class="veFoto" href="/api/vehiculos/${d.id}/fotos/${f.orden}" target="_blank" rel="noopener">
-          <img loading="lazy" src="/api/vehiculos/${d.id}/fotos/${f.orden}" alt="Foto ${f.orden} del daño"></a>`).join("")}
+          <img loading="lazy" src="/api/vehiculos/${d.id}/fotos/${f.orden}" alt="${esc(VE_ROTULO[f.tipo] || "Foto")}">
+          <span class="veFoto__rot${f.tipo === "dano" ? " veFoto__rot--dano" : ""}">${f.orden}. ${esc(VE_ROTULO[f.tipo] || "Daño")}</span></a>`).join("")}
       </div>` : ""}
 
     <h3 style="margin:1rem 0 .5rem">Firmas</h3>

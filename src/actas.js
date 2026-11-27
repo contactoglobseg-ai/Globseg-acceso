@@ -483,7 +483,19 @@ function desfaseChile(d) {
  * impreso en el texto. Así la firma cubre también las fotos: si alguien
  * reemplazara una en la carpeta, ya no calzaría con lo firmado.
  */
-const MAX_FOTOS_VEHICULO = 6;
+const MAX_FOTOS_VEHICULO = 6;     // las del daño, aparte de las cinco de siempre
+
+/* Las cinco fotos que se sacan SIEMPRE al pasar la camioneta, haya daño o no
+ * (lo pidió la gerencia el 27-11-2026): así queda cómo estaba por cada lado
+ * aunque nadie haya visto nada. Las fotos del daño van aparte. */
+export const FOTOS_VEHICULO = [
+  ['frente', 'Frente'],
+  ['lateral_izq', 'Lateral izquierdo'],
+  ['lateral_der', 'Lateral derecho'],
+  ['trasera', 'Trasera'],
+  ['interior', 'Interior'],
+];
+const ROTULO_FOTO = Object.fromEntries([...FOTOS_VEHICULO, ['dano', 'Daño']]);
 
 /** «ab-cd 12» → «ABCD12». null si no parece una patente. */
 export function patenteLimpia(v) {
@@ -518,15 +530,26 @@ function cuerpoVehiculo({ emp, instalacion, cuando, patente, entrega, recibe, da
   l.push('');
   l.push('ESTADO DEL VEHÍCULO AL MOMENTO DE LA ENTREGA');
   l.push('');
+  const generales = fotos.filter((f) => f.tipo !== 'dano');
+  const deDano = fotos.filter((f) => f.tipo === 'dano');
+  // Cada foto con su número (el mismo que se ve al abrir el acta), qué muestra
+  // y su huella: si alguien cambiara una en la carpeta, ya no calzaría.
+  const linea = (f) => l.push(`    ${f.orden}. ${ROTULO_FOTO[f.tipo]}: ${f.sha256}`);
+  if (generales.length) {
+    l.push('  Fotografías del vehículo, identificadas por su huella digital (SHA-256):');
+    generales.forEach(linea);
+    l.push('');
+  }
   if (danos) {
     l.push('  Presenta los siguientes daños u observaciones:');
     l.push('  ' + danos.split('\n').map((x) => x.trim()).join('\n  '));
     l.push('');
-    l.push(fotos.length
-      ? `  Se adjuntan ${fotos.length} fotografía${fotos.length === 1 ? '' : 's'}, ` +
-        'identificadas por su huella digital (SHA-256):'
-      : '  No se adjuntaron fotografías.');
-    fotos.forEach((f, i) => l.push(`    ${i + 1}. ${f.sha256}`));
+    if (deDano.length) {
+      l.push(`  Fotografías del daño (${deDano.length}):`);
+      deDano.forEach(linea);
+    } else {
+      l.push('  No se adjuntaron fotografías del daño.');
+    }
   } else {
     l.push('  Sin daños a la vista. Quien recibe declara haber revisado el vehículo');
     l.push('  y no haber observado daños.');
@@ -567,25 +590,36 @@ export async function crearCambioVehiculo(env, cuerpo, quien) {
     return { error: 'Describa el daño: dónde está y cómo es', status: 400 };
   }
 
-  // Las fotos: solo con daño, y validadas antes de subir nada.
-  const listaFotos = conDanos && Array.isArray(cuerpo.fotos) ? cuerpo.fotos : [];
-  if (listaFotos.length > MAX_FOTOS_VEHICULO) {
-    return { error: `Máximo ${MAX_FOTOS_VEHICULO} fotos por cambio de vehículo`, status: 400 };
+  // Las fotos, todas validadas antes de subir nada: las cinco de siempre (una
+  // de cada lado, obligatorias) y, si hay daño, las del daño.
+  const recibidas = Array.isArray(cuerpo.fotos) ? cuerpo.fotos : [];
+  const generales = [];
+  for (const [tipo, rotulo] of FOTOS_VEHICULO) {
+    const delTipo = recibidas.filter((f) => f && f.tipo === tipo);
+    if (!delTipo.length) return { error: `Falta la foto: ${rotulo.toLowerCase()}`, status: 400 };
+    if (delTipo.length > 1) return { error: `Va una sola foto de cada lado (${rotulo.toLowerCase()})`, status: 400 };
+    generales.push(delTipo[0]);
+  }
+  // Las sin tipo vienen de una versión anterior de la app: se toman como del daño.
+  const deDano = conDanos ? recibidas.filter((f) => f && (f.tipo === 'dano' || !f.tipo)) : [];
+  if (deDano.length > MAX_FOTOS_VEHICULO) {
+    return { error: `Máximo ${MAX_FOTOS_VEHICULO} fotos del daño`, status: 400 };
   }
   const fotos = [];
-  for (const f of listaFotos) {
-    const b = bytesDeFoto(f && f.foto);
+  for (const [i, f] of [...generales, ...deDano].entries()) {
+    const b = bytesDeFoto(f.foto);
     if (!b) return { error: 'Una de las fotos no es una imagen JPEG válida', status: 400 };
     if (b.demasiado) return { error: 'Una de las fotos pesa demasiado (máximo 1,5 MB)', status: 413 };
-    fotos.push({ bytes: b.bytes, sha256: await hashBytes(b.bytes),
+    fotos.push({ orden: i + 1, tipo: f.tipo && ROTULO_FOTO[f.tipo] ? f.tipo : 'dano',
+                 bytes: b.bytes, sha256: await hashBytes(b.bytes),
                  lat: numeroONulo(f.lat, -90, 90), lon: numeroONulo(f.lon, -180, 180),
                  exactitud_m: numeroONulo(f.exactitud_m, 0, 100000) });
   }
 
   const ahora = new Date();
   const carpeta = `vehiculos/${fechaChile(ahora)}/${crypto.randomUUID()}`;
-  for (const [i, f] of fotos.entries()) {
-    f.ruta = `${carpeta}/${i + 1}.jpg`;
+  for (const f of fotos) {
+    f.ruta = `${carpeta}/${f.orden}-${f.tipo}.jpg`;
     try {
       await subirFoto(env, CARPETA_NOVEDADES, f.ruta, f.bytes);
     } catch (e) {
@@ -619,15 +653,15 @@ export async function crearCambioVehiculo(env, cuerpo, quien) {
   }));
 
   if (fotos.length) {
-    await insertar(env, 'fotos_vehiculo', fotos.map((f, i) => ({
-      cambio_id: fila.id, orden: i + 1, ruta: f.ruta, bytes: f.bytes.length, sha256: f.sha256,
+    await insertar(env, 'fotos_vehiculo', fotos.map((f) => ({
+      cambio_id: fila.id, orden: f.orden, tipo: f.tipo, ruta: f.ruta, bytes: f.bytes.length, sha256: f.sha256,
       lat: f.lat, lon: f.lon, exactitud_m: f.exactitud_m == null ? null : Math.round(f.exactitud_m),
     })));
   }
 
   await anotar(env, quien.usuario, 'cambio_vehiculo', fila.id, 'emitió un acta de cambio de vehículo',
     `${fila.numero} · ${instalacion.nombre} · ${patente} · entrega ${entrega.nombre}, recibe ${recibe.nombre}` +
-    (conDanos ? ` · con daños (${fotos.length} foto${fotos.length === 1 ? '' : 's'})` : ''));
+    ` · ${fotos.length} fotos` + (conDanos ? ` · con daños (${deDano.length} del daño)` : ''));
 
   return { cambio: { ...fila, firmas: [], fotos: fotos.length }, por_confirmar: emp.por_confirmar };
 }
@@ -877,7 +911,7 @@ export async function verActa(env, entidad, id) {
 
   const obligatorias = OBLIGATORIAS[entidad];
   const fotos = entidad === 'cambio_vehiculo'
-    ? await buscar(env, `fotos_vehiculo?select=orden,sha256,lat,lon,exactitud_m&cambio_id=eq.${acta.id}&order=orden.asc`)
+    ? await buscar(env, `fotos_vehiculo?select=orden,tipo,sha256,lat,lon,exactitud_m&cambio_id=eq.${acta.id}&order=orden.asc`)
     : [];
   return {
     documento: acta,
